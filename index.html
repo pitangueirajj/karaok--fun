@@ -1,0 +1,324 @@
+
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Karaokê Fun</title>
+<style>
+body {
+  background: #100c20;
+  color: white;
+  font-family: system-ui, sans-serif;
+  margin: auto;
+  padding: 24px;
+  max-width: 600px;
+}
+h1 {
+  color: #c4a5ff;
+  font-size: 38px;
+  text-align: center;
+}
+section {
+  background: #231a39;
+  border-radius: 20px;
+  padding: 20px;
+  margin: 16px 0;
+}
+button {
+  background: #7950e8;
+  color: white;
+  border: 0;
+  border-radius: 14px;
+  padding: 16px;
+  font-size: 18px;
+  width: 100%;
+  margin: 6px 0;
+}
+button:disabled {
+  opacity: 0.5;
+}
+#note {
+  font-size: 48px;
+  text-align: center;
+}
+#score {
+  font-size: 50px;
+  color: #bca2ff;
+}
+progress {
+  width: 100%;
+  accent-color: #a78bfa;
+}
+small {
+  color: #c6bdd8;
+}
+</style>
+</head>
+<body>
+
+<h1>🎤 Karaokê Fun</h1>
+<p style="text-align:center">Sua voz, seu show!</p>
+
+<section>
+<h2>🎵 Treino de afinação</h2>
+<p>Ouça a nota e cante "lá" quando aparecer CANTE.</p>
+<div id="note">♪</div>
+<p id="status">Pronto para começar</p>
+<progress id="progress" max="18" value="0"></progress>
+<button id="start">🎤 Começar treino</button>
+<button id="stop" disabled>⏹ Parar</button>
+<small>Use fones de ouvido para melhorar a avaliação.</small>
+</section>
+
+<section>
+<h2>🏆 Sua pontuação</h2>
+<div id="score">—</div>
+<p id="feedback">Sua avaliação aparecerá aqui.</p>
+</section>
+
+<section>
+<h2>📺 Conectar à televisão</h2>
+<button id="tv">Como conectar à TV</button>
+<p id="tvinfo"></p>
+</section>
+
+<section>
+<h2>🎙 Testar microfone</h2>
+<button id="mic">Testar microfone</button>
+<p id="micinfo"></p>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+
+let ctx, stream, analyser, raf, oscillator;
+let active = false;
+let session = 0;
+
+const notes = [
+  ["Dó", 261.63],
+  ["Ré", 293.66],
+  ["Mi", 329.63],
+  ["Sol", 392],
+  ["Mi", 329.63],
+  ["Dó", 261.63]
+];
+
+function pitch(a, sr) {
+  let rms = Math.sqrt(
+    a.reduce((s,x) => s+x*x,0)/a.length
+  );
+  if(rms < 0.015) return 0;
+
+  let best = 0, lag = 0, prev = 0;
+
+  for(let l = Math.floor(sr/850);
+      l < Math.min(a.length/2,sr/75); l++) {
+
+    let xy = 0, xx = 0, yy = 0;
+
+    for(let i=0;i<a.length-l;i+=2) {
+      let x=a[i], y=a[i+l];
+      xy+=x*y;
+      xx+=x*x;
+      yy+=y*y;
+    }
+
+    let c=xy/Math.sqrt(xx*yy||1);
+
+    if(prev>0.88 && c<prev && best>0.88)
+      return sr/lag;
+
+    if(c>best) {
+      best=c;
+      lag=l;
+    }
+    prev=c;
+  }
+  return best>0.8 ? sr/lag : 0;
+}
+
+function cleanup() {
+  active=false;
+  cancelAnimationFrame(raf);
+
+  if(oscillator) {
+    try { oscillator.stop(); } catch(e) {}
+  }
+
+  if(stream)
+    stream.getTracks().forEach(t=>t.stop());
+
+  if(ctx && ctx.state!=="closed")
+    ctx.close().catch(()=>{});
+
+  $("start").disabled=false;
+  $("stop").disabled=true;
+  $("mic").disabled=false;
+}
+
+$("stop").onclick=()=>{
+  session++;
+  cleanup();
+  $("status").textContent="Treino interrompido";
+};
+
+$("start").onclick=async()=>{
+  let token=++session;
+
+  $("start").disabled=true;
+  $("mic").disabled=true;
+  $("score").textContent="—";
+  $("progress").value=0;
+
+  try {
+    if(!navigator.mediaDevices?.getUserMedia)
+      throw Error("Abra o aplicativo pelo Safari usando HTTPS.");
+
+    ctx=new(window.AudioContext||
+      window.webkitAudioContext)();
+
+    await ctx.resume();
+
+    stream=await navigator.mediaDevices.getUserMedia({
+      audio:{
+        echoCancellation:true,
+        noiseSuppression:true,
+        autoGainControl:false
+      }
+    });
+
+    if(token!==session) {
+      cleanup();
+      return;
+    }
+
+    analyser=ctx.createAnalyser();
+    analyser.fftSize=2048;
+
+    ctx.createMediaStreamSource(stream)
+      .connect(analyser);
+
+    active=true;
+    $("stop").disabled=false;
+
+    let buf=new Float32Array(analyser.fftSize);
+    let sum=0,count=0,voiced=0;
+    let last=-1,lastSample=0;
+    let begin=performance.now();
+
+    function frame(now) {
+      if(!active) return;
+
+      let t=(now-begin)/1000;
+      let i=Math.floor(t/3);
+
+      $("progress").value=t;
+
+      if(i>=notes.length) {
+        cleanup();
+
+        let score=Math.round(
+          sum/Math.max(1,count)
+        );
+
+        $("score").textContent=voiced?
+          score+"/100":"Sem voz";
+
+        $("status").textContent="Treino concluído!";
+
+        $("feedback").textContent=voiced?
+          (score>=85?"Excelente afinação!":
+           score>=60?"Muito bom! Continue treinando.":
+           "Continue praticando sua afinação."):
+          "Nenhuma voz detectada.";
+
+        return;
+      }
+
+      let phase=t-i*3;
+
+      if(i!==last) {
+        last=i;
+
+        oscillator=ctx.createOscillator();
+        let gain=ctx.createGain();
+
+        oscillator.frequency.value=notes[i][1];
+        gain.gain.value=0.12;
+
+        oscillator.connect(gain)
+          .connect(ctx.destination);
+
+        oscillator.start();
+        oscillator.stop(ctx.currentTime+0.65);
+      }
+
+      $("note").textContent=notes[i][0];
+      $("status").textContent=phase<1?
+        "👂 OUÇA":"🎤 CANTE";
+
+      if(phase>1.15 && now-lastSample>100) {
+        lastSample=now;
+
+        analyser.getFloatTimeDomainData(buf);
+
+        let f=pitch(buf,ctx.sampleRate);
+        count++;
+
+        if(f) {
+          voiced++;
+
+          let cents=1200*Math.log2(f/notes[i][1]);
+          cents-=1200*Math.round(cents/1200);
+
+          sum+=Math.max(0,100-Math.abs(cents)*0.8);
+        }
+      }
+
+      raf=requestAnimationFrame(frame);
+    }
+
+    raf=requestAnimationFrame(frame);
+
+  } catch(e) {
+    cleanup();
+    $("status").textContent="Erro: "+e.message;
+  }
+};
+
+$("tv").onclick=()=>{
+  $("tvinfo").textContent=
+    "Conecte o iPhone e a TV TCL ao mesmo Wi-Fi. "+
+    "Abra a Central de Controle do iPhone, "+
+    "toque em Espelhar a Tela e selecione sua TV, "+
+    "caso ela seja compatível com AirPlay.";
+};
+
+$("mic").onclick=async()=>{
+  $("mic").disabled=true;
+  $("start").disabled=true;
+
+  try {
+    let test=await navigator.mediaDevices
+      .getUserMedia({audio:true});
+
+    $("micinfo").textContent=
+      "✅ Acesso ao microfone autorizado!";
+
+    test.getTracks().forEach(t=>t.stop());
+
+  } catch(e) {
+    $("micinfo").textContent=
+      "❌ Não foi possível acessar o microfone: "+
+      e.message;
+  } finally {
+    $("mic").disabled=false;
+    $("start").disabled=false;
+  }
+};
+</script>
+
+</body>
+</html>
